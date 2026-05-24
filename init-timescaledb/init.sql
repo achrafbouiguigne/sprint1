@@ -1,43 +1,35 @@
 -- Extension TimescaleDB
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 
--- Table des trends (hypertable pour time-series)
-CREATE TABLE IF NOT EXISTS trend_snapshots (
-    time TIMESTAMPTZ NOT NULL,
-    keyword VARCHAR(100) NOT NULL,
-    category VARCHAR(50),
-    volume INTEGER NOT NULL,
-    velocity DECIMAL(10,4),
-    acceleration DECIMAL(10,4),
-    z_score DECIMAL(10,4),
-    trend_score DECIMAL(10,4),
-    engagement_avg DECIMAL(10,4),
-    sentiment_avg DECIMAL(10,4),
-    sources JSONB
+DROP TABLE IF EXISTS trend_snapshots CASCADE;
+DROP TABLE IF EXISTS trend_predictions CASCADE;
+DROP TABLE IF EXISTS predictions CASCADE;
+
+-- Table des trends v2
+CREATE TABLE trend_snapshots (
+  ts           TIMESTAMPTZ NOT NULL,
+  dim_type     TEXT NOT NULL,         -- 'category' | 'topic' | 'keyword'
+  dim_id       TEXT NOT NULL,         -- 'AI' | 'topic_47' | 'rust async'
+  window_size  TEXT NOT NULL,         -- '1h' | '6h' | '24h'
+  count        INTEGER,
+  velocity     DOUBLE PRECISION,
+  acceleration DOUBLE PRECISION,
+  z_score      DOUBLE PRECISION
 );
+SELECT create_hypertable('trend_snapshots', 'ts');
+CREATE INDEX ON trend_snapshots (dim_type, dim_id, ts DESC);
 
--- Conversion en hypertable (partitionnement automatique par temps)
-SELECT create_hypertable('trend_snapshots', 'time', if_not_exists => true);
-
--- Index pour performance des requêtes
-CREATE INDEX IF NOT EXISTS idx_trends_keyword_time 
-  ON trend_snapshots(keyword, time DESC);
-
-CREATE INDEX IF NOT EXISTS idx_trends_score 
-  ON trend_snapshots(trend_score DESC, time DESC);
-
--- Table des prédictions
-CREATE TABLE IF NOT EXISTS trend_predictions (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    keyword VARCHAR(100) NOT NULL,
-    predicted_at TIMESTAMPTZ NOT NULL,
-    prediction_horizon INTERVAL,
-    predicted_volume INTEGER,
-    predicted_score DECIMAL(10,4),
-    confidence DECIMAL(5,4),
-    model_version VARCHAR(20),
-    features JSONB
+-- Table des prédictions v2
+CREATE TABLE predictions (
+  ts            TIMESTAMPTZ NOT NULL,  -- timestamp prédit (futur)
+  dim_type      TEXT NOT NULL,
+  dim_id        TEXT NOT NULL,
+  cycle_id      TEXT NOT NULL,
+  predicted_at  TIMESTAMPTZ NOT NULL,
+  yhat          DOUBLE PRECISION,
+  yhat_lower    DOUBLE PRECISION,
+  yhat_upper    DOUBLE PRECISION,
+  model_type    TEXT
 );
-
-CREATE INDEX IF NOT EXISTS idx_predictions_keyword 
-  ON trend_predictions(keyword, predicted_at DESC);
+SELECT create_hypertable('predictions', 'ts');
+CREATE INDEX ON predictions (dim_type, dim_id, predicted_at DESC);

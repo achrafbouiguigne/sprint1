@@ -56,6 +56,7 @@ services:
       - LOG_LEVEL=DEBUG
     volumes:
       - ./python-services/nlp-worker:/app   # ← HOT-RELOAD Python
+      - ./python-services/common:/app/common
     depends_on:
       - redis
     networks:

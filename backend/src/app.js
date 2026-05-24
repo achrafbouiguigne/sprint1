@@ -17,33 +17,9 @@ const { resolvers } = require('./graphql/resolvers');
 const app = express();
 const server = http.createServer(app);
 
-const { BullMQAdapter } = require('@bull-board/api/bullMQAdapter');
-const { createBullBoard } = require('@bull-board/api');
-const { ExpressAdapter } = require('@bull-board/express');
-
-const { rawQueue, processedQueue, enrichedQueue } = require('./queues/postQueue');
 const { metrics, registry } = require('./monitoring/metrics');
 const logger = require('./utils/logger');
-const { listenForNLPResults } = require('./services/pythonBridgeService');
 
-
-
-// Crée l’adaptateur Express
-const serverAdapter = new ExpressAdapter();
-serverAdapter.setBasePath('/admin/queues');
-
-// Crée le dashboard Bull Board
-createBullBoard({
-  queues: [
-    new BullMQAdapter(rawQueue),
-    new BullMQAdapter(processedQueue),
-    new BullMQAdapter(enrichedQueue),
-  ],
-  serverAdapter,
-});
-
-// Route pour accéder au dashboard
-app.use('/admin/queues', serverAdapter.getRouter());
 
 
 async function start() {
@@ -53,17 +29,6 @@ async function start() {
   // Redis
   await connectRedis();
   
-  // Attendre que le bridge Redis soit prêt avant d'écouter
-const { redis: redisBridge } = require('./services/pythonBridgeService');
-
-await new Promise((resolve, reject) => {
-  if (redisBridge.status === 'ready') return resolve();
-  redisBridge.once('ready', resolve);
-  redisBridge.once('error', reject);
-});
-
-  listenForNLPResults();
-  logger.info('🔗 Pont Node.js ↔ Python NLP activé');
 
   // Schema GraphQL
   const schema = makeExecutableSchema({ typeDefs, resolvers });
@@ -102,10 +67,11 @@ await new Promise((resolve, reject) => {
 
   // Scheduler
   startScheduler();
-  // Workers
-  require('./workers/cleanWorker');
-  require('./workers/nlpWorker');
+  // Workers v2
+  require('./workers/classifierWorker');
+  require('./workers/persistWorker');
   require('./workers/trendWorker');
+  require('./workers/cacheWorker');
 
 
   server.listen(process.env.PORT || 3001, () => {

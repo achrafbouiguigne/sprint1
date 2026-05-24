@@ -1,207 +1,158 @@
-import redis
-import json
 import os
+import json
 import logging
-import time
-import spacy
+import asyncio
+import redis
+from sentence_transformers import SentenceTransformer
+from transformers import pipeline
 from keybert import KeyBERT
+import sys
 
-# ─────────────────────────────────────────────
-# CONFIGURATION LOGS
-# ─────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s [%(levelname)s] %(message)s'
-)
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common.streams import Streams
+from common.publisher import publish_event
+from common.consumer import start_consumer
+from common.serialization import encode_embedding
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 logger = logging.getLogger(__name__)
 
-# ─────────────────────────────────────────────
-# INITIALISATION DES MODÈLES NLP
-# ─────────────────────────────────────────────
-def load_models():
-    """Charge les modèles NLP avec fallback gracieux"""
-    models = {"nlp": None, "keybert": None}
-    
-    # Charger spaCy (Named Entity Recognition)
-    try:
-        models["nlp"] = spacy.load("en_core_web_sm")
-        logger.info("✅ Modèle spaCy 'en_core_web_sm' chargé")
-    except OSError:
-        logger.warning("⚠️ spaCy modèle non trouvé. NER désactivé.")
-    
-    # Charger KeyBERT (extraction keywords sémantiques)
-    try:
-        models["keybert"] = KeyBERT()
-        logger.info("✅ KeyBERT initialisé")
-    except Exception as e:
-        logger.warning(f"⚠️ KeyBERT échec: {e}. Fallback TF-IDF activé.")
-    
-    return models
+CATEGORIES = [
+    "AI and Machine Learning",
+    "Frontend Web Development",
+    "Backend Web Development",
+    "DevOps and Cloud Infrastructure",
+    "Databases",
+    "Programming Languages",
+    "Cybersecurity",
+    "Mobile Development",
+    "Data Engineering"
+]
 
-# ─────────────────────────────────────────────
-# EXTRACTION KEYWORDS (Sémantique)
-# ─────────────────────────────────────────────
-def extract_keywords(text, nlp_models, max_keywords=10):
-    """Extrait des keywords sémantiques depuis un texte"""
-    keywords = []
-    
-    # Option 1: KeyBERT (si disponible)
-    if nlp_models["keybert"]:
-        try:
-            kw = nlp_models["keybert"].extract_keywords(
-                text,
-                keyphrase_ngram_range=(1, 3),  # 1 à 3 mots
-                stop_words='english',
-                top_n=max_keywords,
-                diversity=0.7  # Évite les doublons sémantiques
-            )
-            keywords = [{"text": k[0], "score": round(k[1], 3)} for k in kw]
-            logger.debug(f"🔑 KeyBERT: {len(keywords)} keywords extraits")
-            return keywords
-        except Exception as e:
-            logger.warning(f"⚠️ KeyBERT erreur: {e}. Fallback simple.")
-    
-    # Option 2: Fallback simple (regex + fréquence)
-    words = text.lower().replace('[^a-z\s]', '').split()
-    stopwords = {'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for'}
-    freq = {}
-    for w in words:
-        if len(w) > 3 and w not in stopwords:
-            freq[w] = freq.get(w, 0) + 1
-    keywords = [{"text": k, "score": round(v/len(words), 3)} 
-                for k, v in sorted(freq.items(), key=lambda x: -x[1])[:max_keywords]]
-    logger.debug(f"🔑 Fallback: {len(keywords)} keywords extraits")
-    return keywords
+CATEGORY_MAP = {
+    "AI and Machine Learning": "AI",
+    "Frontend Web Development": "Frontend",
+    "Backend Web Development": "Backend",
+    "DevOps and Cloud Infrastructure": "DevOps",
+    "Databases": "Database",
+    "Programming Languages": "Languages",
+    "Cybersecurity": "Security",
+    "Mobile Development": "Mobile",
+    "Data Engineering": "DataEng"
+}
 
-# ─────────────────────────────────────────────
-# DÉTECTION ENTITÉS (spaCy NER)
-# ─────────────────────────────────────────────
-def extract_entities(text, nlp_models):
-    """Détecte les entités nommées (technologies, entreprises...)"""
-    entities = []
-    if not nlp_models["nlp"]:
-        return entities
-    
-    try:
-        doc = nlp_models["nlp"](text)
-        for ent in doc.ents:
-            # Filtrer uniquement les entités pertinentes pour l'IT
-            if ent.label_ in ["ORG", "PRODUCT", "GPE", "TECH"] or len(ent.text) > 3:
-                entities.append({
-                    "text": ent.text,
-                    "type": ent.label_,
-                    "confidence": 0.8  # Score simplifié
-                })
-        logger.debug(f"🏷️  NER: {len(entities)} entités détectées")
-    except Exception as e:
-        logger.warning(f"⚠️ NER erreur: {e}")
-    return entities
+class NLPModels:
+    def __init__(self):
+        logger.info("⏳ Loading KeyBERT...")
+        self.keybert = KeyBERT()
+        
+        logger.info("⏳ Loading Zero-Shot Classifier (DeBERTa-v3-base-mnli-fever-anli)...")
+        self.classifier = pipeline(
+            "zero-shot-classification",
+            model="MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
+        )
+        
+        logger.info("⏳ Loading Sentence Transformer (all-MiniLM-L6-v2)...")
+        self.embedder = SentenceTransformer("all-MiniLM-L6-v2")
+        logger.info("✅ All ML models loaded.")
 
-# ─────────────────────────────────────────────
-# ANALYSE SENTIMENT (Simple)
-# ─────────────────────────────────────────────
-def analyze_sentiment(text):
-    """Analyse sentiment basique (positif/négatif/neutre)"""
-    # Liste simplifiée de mots sentimentaux tech
-    positive = {'great', 'excellent', 'amazing', 'love', 'best', 'awesome', 'impressive', 'powerful'}
-    negative = {'bad', 'terrible', 'hate', 'worst', 'awful', 'slow', 'buggy', 'broken'}
-    
-    words = set(text.lower().split())
-    pos_count = len(words & positive)
-    neg_count = len(words & negative)
-    
-    if pos_count > neg_count:
-        return {"score": 0.7, "label": "positive"}
-    elif neg_count > pos_count:
-        return {"score": -0.7, "label": "negative"}
-    return {"score": 0.0, "label": "neutral"}
+models = NLPModels()
+redis_client = redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379"))
 
-# ─────────────────────────────────────────────
-# TRAITEMENT PRINCIPAL D'UN POST
-# ─────────────────────────────────────────────
-def process_post(message, nlp_models):
-    """Traite un post et retourne les résultats NLP"""
-    start_time = time.time()
-    
-    try:
-        content = f"{message.get('title', '')} {message.get('content', '')}".strip()
-        if len(content) < 20:
-            return {"error": "content_too_short"}
-        
-        # Extraire keywords, entités, sentiment
-        keywords = extract_keywords(content, nlp_models)
-        entities = extract_entities(content, nlp_models)
-        sentiment = analyze_sentiment(content)
-        
-        processing_time = round((time.time() - start_time) * 1000, 2)
-        
-        logger.info(f"✅ Post traité en {processing_time}ms: {len(keywords)} keywords, {len(entities)} entités")
-        
-        return {
-            "job_id": message.get("job_id"),
-            "status": "success",
-            "processing_time_ms": processing_time,
-            "result": {
-                "keywords": keywords,
-                "entities": entities,
-                "sentiment": sentiment,
-                "language": "en"  # À améliorer avec langdetect plus tard
-            }
-        }
-        
-    except Exception as e:
-        logger.error(f"❌ Erreur traitement post: {e}")
-        return {
-            "job_id": message.get("job_id"),
-            "status": "error",
-            "error": {"code": "PROCESSING_ERROR", "message": str(e)}
-        }
+async def extract_keywords(text):
+    loop = asyncio.get_running_loop()
+    def _run():
+        kw = models.keybert.extract_keywords(
+            text, keyphrase_ngram_range=(1, 3), stop_words='english', top_n=5, diversity=0.7
+        )
+        return [{"text": k[0], "score": round(k[1], 3)} for k in kw]
+    return await loop.run_in_executor(None, _run)
 
-# ─────────────────────────────────────────────
-# BOUCLE PRINCIPALE DU WORKER
-# ─────────────────────────────────────────────
-def main():
-    logger.info("🚀 NLP Worker démarré")
-    
-    # Charger les modèles NLP
-    nlp_models = load_models()
-    
-    # Connexion Redis
-    redis_url = os.getenv("REDIS_URL", "redis://redis:6379")
-    logger.info(f"🔌 Connexion à Redis: {redis_url}")
-    
-    while True:
-        try:
-            r = redis.from_url(redis_url)
-            r.ping()
-            logger.info("✅ Connecté à Redis. En écoute sur 'nlp_queue'...")
-            
-            # Boucle de consommation des messages
-            while True:
-                # Attendre un message (timeout 5s pour permettre les Ctrl+C)
-                result = r.brpop("nlp_queue", timeout=5)
+async def classify_text(text):
+    loop = asyncio.get_running_loop()
+    def _run():
+        res = models.classifier(
+            text, candidate_labels=CATEGORIES, multi_label=True,
+            hypothesis_template="This text discusses {}."
+        )
+        scores = {CATEGORY_MAP[label]: score for label, score in zip(res['labels'], res['scores'])}
+        
+        primary = "Other"
+        secondary = []
+        best_score = 0
+        
+        for cat, score in scores.items():
+            if score > best_score:
+                best_score = score
+                if score > 0.5:
+                    primary = cat
+            elif score > 0.4:
+                secondary.append(cat)
                 
-                if result:
-                    _, raw_message = result
-                    message = json.loads(raw_message)
-                    logger.info(f"📥 Message reçu: job_id={message.get('job_id')}")
-                    
-                    # Traiter le post
-                    response = process_post(message, nlp_models)
-                    
-                    # Envoyer la réponse
-                    r.lpush("nlp_results_queue", json.dumps(response))
-                    logger.info(f"📤 Réponse envoyée: {response['status']}")
-                    
-        except redis.ConnectionError:
-            logger.warning("⏳ Redis indisponible, réessai dans 3s...")
-            time.sleep(3)
-        except KeyboardInterrupt:
-            logger.info("🛑 Arrêt du worker demandé")
-            break
-        except Exception as e:
-            logger.error(f"❌ Erreur inattendue: {e}")
-            time.sleep(2)
+        return {
+            "primary_category": primary,
+            "secondary_categories": secondary,
+            "category_scores": scores,
+            "confidence": best_score
+        }
+    return await loop.run_in_executor(None, _run)
+
+async def generate_embedding(text):
+    loop = asyncio.get_running_loop()
+    def _run():
+        return models.embedder.encode(text, normalize_embeddings=True).tolist()
+    return await loop.run_in_executor(None, _run)
+
+def handle_post_filtered_it(event_data):
+    # event_data is the envelope. The actual post payload is a JSON string in 'data'
+    try:
+        post = json.loads(event_data.get('data', '{}'))
+    except Exception as e:
+        logger.error(f"Failed to parse event data: {e}")
+        return
+
+    text = f"{post.get('title', '')} {post.get('content', '')}".strip()
+    if len(text) < 10:
+        logger.warning(f"Text too short for post {post.get('external_id')}. Raw event_data: {event_data}")
+        return
+
+    # Run ML tasks synchronously in this handler (asyncio wrapper)
+    async def run_pipeline():
+        kw_task = extract_keywords(text)
+        class_task = classify_text(text)
+        emb_task = generate_embedding(text)
+        
+        keywords, classification, embedding = await asyncio.gather(kw_task, class_task, emb_task)
+        
+        enriched_post = {
+            **post,
+            "keywords": keywords,
+            "primary_category": classification["primary_category"],
+            "secondary_categories": classification["secondary_categories"],
+            "category_scores": classification["category_scores"],
+            "confidence": classification["confidence"],
+            "embedding": encode_embedding(embedding)
+        }
+        
+        publish_event(
+            redis_client,
+            Streams.POST_ENRICHED,
+            "PostEnriched",
+            post.get("external_id"),
+            "nlp-worker",
+            enriched_post
+        )
+        logger.info(f"✅ Post {post.get('external_id')} enriched. Category: {classification['primary_category']}")
+
+    asyncio.run(run_pipeline())
 
 if __name__ == "__main__":
-    main()
+    logger.info("🚀 NLP Worker V2 starting...")
+    start_consumer(
+        redis_client,
+        Streams.POST_FILTERED_IT,
+        "nlp-group",
+        "nlp-worker-1",
+        handle_post_filtered_it,
+        use_idempotency=True
+    )
